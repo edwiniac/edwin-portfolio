@@ -337,7 +337,7 @@ export function install(ctx) {
           + vec3(0.85, 0.42, 0.14) * min(torch, 1.2) * 0.7
           + mix(vec3(0.5, 0.42, 0.85), vec3(0.8, 0.58, 0.4), uWarm * 0.6) * portal * 0.45 * (0.4 + n)
           + vec3(0.8, 0.5, 0.25) * lamp * 0.45;
-        float a = dens * edge * view * nearF * fogF * (0.22 + 0.2 * min(1.0, torch + lamp + portal * 0.4));
+        float a = dens * edge * view * nearF * fogF * (0.22 + 0.2 * min(1.0, torch + lamp + portal * 0.4)) * (1.0 - 0.45 * uWarm);
         gl_FragColor = vec4(col, a);
       }`,
     transparent: true, depthWrite: false, depthTest: true, fog: false, side: THREE.DoubleSide,
@@ -534,7 +534,7 @@ export function install(ctx) {
       const kf = 1 - Math.exp(-dt * 4);
       portalFade += (pOn - portalFade) * kf;
       lampFade += (lOn - lampFade) * kf;
-      const str = s.moodPortal * (0.4 + s.warm) + s.k * 1.5;
+      const str = s.moodPortal * (0.4 + s.warm * 0.4) + s.k * 1.5;
       const ru = raysMat.uniforms;
       ru.uSrc0.value.set(s.portalNDC.x * 0.5 + 0.5, s.portalNDC.y * 0.5 + 0.5);
       ru.uSrc1.value.set(s.lampNDC.x * 0.5 + 0.5, s.lampNDC.y * 0.5 + 0.5);
@@ -554,7 +554,7 @@ export function install(ctx) {
         torchPos[i].set(fp.x - TORCHES[i].side * 0.8, fp.y, fp.z, s.torchLit[i] * (0.3 + 0.7 * s.moodTorch));
       }
       fu.uLamp.value.set(s.lamp.x, s.lamp.y, s.lamp.z, s.begun ? 0.9 + s.level : 0);
-      fu.uPortal.value.w = (0.5 + s.warm * 0.8) * s.moodPortal + s.k * 0.6;
+      fu.uPortal.value.w = (0.5 + s.warm * 0.3) * s.moodPortal + s.k * 0.6;
 
       // heat haze
       if (hazeU) {
