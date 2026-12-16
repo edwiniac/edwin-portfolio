@@ -51,14 +51,18 @@ const FilmShader = {
       float ca = (0.0022 + uKick*0.012) * r2 * 4.0;
       vec3 col = vec3(0.0);
       // radial streak toward the vanishing point while warping between chapters
+      // spectral dispersion: each sample takes a different wavelength across the CA spread
+      vec3 wsum = vec3(0.0);
       for (int i = 0; i < SAMPLES; i++){
-        float s = 1.0 - uKick * 0.085 * float(i) / float(SAMPLES);
-        vec2 uv = 0.5 + c * s;
-        col.r += texture2D(tDiffuse, uv + c*ca).r;
-        col.g += texture2D(tDiffuse, uv).g;
-        col.b += texture2D(tDiffuse, uv - c*ca).b;
+        float fi = (float(i) + 0.5) / float(SAMPLES);
+        float s = 1.0 - uKick * 0.085 * fi;
+        float lam = fi * 2.0 - 1.0;                       // -1 red … +1 blue
+        vec3 w = clamp(vec3(-lam * 1.4 + 0.2, 1.0 - abs(lam) * 1.3, lam * 1.4 + 0.2), 0.0, 1.0) + 0.08;
+        vec2 uv = 0.5 + c * s - c * ca * lam * 1.4;
+        col += texture2D(tDiffuse, uv).rgb * w;
+        wsum += w;
       }
-      col /= float(SAMPLES);
+      col /= wsum;
       float v = smoothstep(0.92, 0.22, length(c * vec2(1.0, 1.12)));
       col *= mix(0.12, 1.0, v);
       col += (hash(vUv * 900.0 + fract(uTime) * 61.0) - 0.5) * 0.028;
@@ -181,6 +185,7 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
     for (const side of [-1, 1]) {
       const flame = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.36, 0.24), new THREE.MeshBasicMaterial({ color: COLD.clone() }));
       flame.position.set(side * 7.9, 5.0, z);
+      flame.layers.enable(1);
       scene.add(flame);
       const light = new THREE.PointLight('#6366f1', 3, 15, 1.7);
       light.position.set(side * 7.3, 5.2, z);
@@ -215,6 +220,7 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
   portalGroup.add(portalDisc);
   portalGroup.position.set(0, 0, PORTAL_Z);
   scene.add(portalGroup);
+  portalGroup.traverse(o => o.layers.enable(1));
 
   // ── Drifting light cubes ────────────────────────
   const FLOAT_N = coarse ? 36 : 64;
@@ -263,6 +269,7 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
   swarm.frustumCulled = false;
   const swarmGroup = new THREE.Group();
   swarmGroup.add(swarm);
+  swarm.layers.enable(1);
   scene.add(swarmGroup);
   const PAL = [new THREE.Color('#6f4fd6'), new THREE.Color('#e8862c'), new THREE.Color('#bfb2ee')];
   const cur = new Float32Array(N * 3), tgt = new Float32Array(N * 3);
@@ -322,31 +329,79 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
   composer.addPass(new RenderPass(scene, cam));
   const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), coarse ? 0.55 : 0.8, 0.55, 0.2);
   composer.addPass(bloom);
-  const film = new ShaderPass({ ...FilmShader, defines: { SAMPLES: coarse ? 2 : 6 } });
+  const film = new ShaderPass({ ...FilmShader, defines: { SAMPLES: coarse ? 3 : 7 } });
   composer.addPass(film);
   const output = new OutputPass();
   composer.addPass(output);
   const bloomBase = bloom.strength;
 
   // ── FX plug-ins (js/fx/*.js) ────────────────────
-  // Each module exports install(ctx) → { update(dt, t, s)?, onChapter(i, prev)?, onBurst(p, x, y)?,
+  // Each module exports install(ctx) → { update(dt, t, s)?, onChapter(i, prev)?, onBurst(worldPt, clientX, clientY)?,
   // onIgnite(ch)?, onResize(w, h)? }. A module that fails to load or throws is simply skipped.
-  const SLOT_BEFORE = { scene: bloom, post: film, grade: output };
+  //
+  // Pass order (ctx.addPass(pass, slot)):
+  //   render → distort (shared, see addDistort) → light → bloom → lens → grade → film → output
+  const RANK = { render: 0, distort: 1, light: 2, bloom: 3, lens: 4, grade: 5, film: 6, output: 7 };
+  composer.passes[0].__rank = 0; bloom.__rank = 3; film.__rank = 6; output.__rank = 7;
+  const sortPasses = () => composer.passes.sort((a, b) => a.__rank - b.__rank);
+
+  // One shared full-screen distortion pass. Modules register a GLSL chunk that adds to `off` (a UV offset,
+  // in UV units) and optionally to `ca` (extra chromatic split, in UV units), given `uv` and `asp` (w/h).
+  const distortChunks = [];
+  const distortUniforms = { tDiffuse: { value: null }, uTime: { value: 0 }, uAspect: { value: window.innerWidth / window.innerHeight } };
+  let distortPass = null;
+  function buildDistort() {
+    const decls = distortChunks.map(c => c.decl || '').join('\n');
+    const bodies = distortChunks.map(c => `{\n${c.body}\n}`).join('\n');
+    const mat = new THREE.ShaderMaterial({
+      uniforms: distortUniforms,
+      vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+      fragmentShader: `
+        uniform sampler2D tDiffuse; uniform float uTime; uniform float uAspect; varying vec2 vUv;
+        ${decls}
+        void main(){
+          vec2 uv = vUv; float asp = uAspect; vec2 off = vec2(0.0); float ca = 0.0;
+          ${bodies}
+          vec2 d = uv + off;
+          vec2 dir = length(off) > 1e-5 ? normalize(off) : vec2(0.0);
+          vec4 c = texture2D(tDiffuse, d);
+          if (ca > 1e-5) { c.r = texture2D(tDiffuse, d + dir * ca).r; c.b = texture2D(tDiffuse, d - dir * ca).b; }
+          gl_FragColor = c;
+        }`,
+    });
+    if (!distortPass) {
+      distortPass = new ShaderPass(mat); distortPass.__rank = RANK.distort;
+      composer.addPass(distortPass); sortPasses();
+    } else { distortPass.material.dispose(); distortPass.material = mat; distortPass.fsQuad.material = mat; }
+  }
+
+  const LAYER_REFLECT = 1;
   const fxList = [];
   const fxState = {
-    chapter: 0, prev: 0, kick: 0, warm: 0, level: 0, begun: false, beginT: 0,
-    mouse: { x: 0, y: 0 }, pointer, lampPos: new THREE.Vector3(), camVel: new THREE.Vector3(),
-    moodBloom: 1, moodTorch: 1, moodPortal: 1, proximity: 0, torches,
+    chapter: 0, prev: 0, kick: 0, k: 0, warm: 0, level: 0, begun: false, beginT: 0, t: 0, dt: 0,
+    mouse: { x: 0, y: 0 }, pointer, lamp: new THREE.Vector3(), camPos: cam.position, camVel: new THREE.Vector3(),
+    moodBloom: 1, moodTorch: 1, moodPortal: 1, proximity: 0,
+    torches, torchLit: new Float32Array(torches.length),
+    // NDC (-1..1) of the portal centre and of the carried light, with on-screen flags
+    portalNDC: new THREE.Vector2(), portalOn: false, lampNDC: new THREE.Vector2(), lampOn: false,
+    quality: 2,   // 2 full, 1 reduced, 0 minimal — lowered automatically when frames run long
   };
-  const tier = coarse ? 'low' : (Math.min(window.devicePixelRatio, 2) * window.innerWidth * window.innerHeight > 3.2e6 ? 'mid' : 'high');
+  const tierNum = reduce ? 0 : coarse ? 1 : 2;
   const fxCtx = {
     THREE, scene, cam, renderer, composer, bloom, film, output, unit,
-    PORTAL_Z, STOPS, BASE_FOV, coarse, reduce, tier, state: fxState,
-    // slot: 'scene' (before bloom: things that should glow), 'post' (after bloom, before film), 'grade' (last, before output)
-    addPass(pass, slot = 'post') {
-      const idx = composer.passes.indexOf(SLOT_BEFORE[slot] || film);
-      composer.insertPass(pass, idx < 0 ? composer.passes.length - 1 : idx);
+    PORTAL_Z, PORTAL_CENTER: new THREE.Vector3(0, 3.8, PORTAL_Z), STOPS, TORCH_Z, BASE_FOV,
+    coarse, reduce, tier: tierNum, state: fxState, shared: {}, LAYER_REFLECT,
+    swarm, swarmMat, swarmGroup, portalGroup, portalDisc, portalMat, ember, floorY: -0.5,
+    addPass(pass, slot = 'lens') {
+      pass.__rank = RANK[slot] ?? RANK.lens;
+      composer.addPass(pass); sortPasses();
       return pass;
+    },
+    // chunk: { decl: 'uniform float uFoo;', body: 'off += ...;', uniforms: { uFoo: { value: 0 } } }
+    addDistort(chunk) {
+      Object.assign(distortUniforms, chunk.uniforms || {});
+      distortChunks.push(chunk); buildDistort();
+      return distortUniforms;
     },
   };
   const FX_MODULES = ['sky', 'volumetrics', 'particles', 'surfaces'];
@@ -358,10 +413,11 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
   };
   for (const name of FX_MODULES) {
     import(`./fx/${name}.js`).then(async m => {
-      const api = await m.install(fxCtx);
+      const api = await (m.install || m.default)(fxCtx);
       if (api) { api.__name = name; fxList.push(api); api.onChapter?.(fxState.chapter, fxState.prev); }
     }).catch(e => console.warn('[fx] skipped', name, e));
   }
+  let slowFor = 0, fastFor = 0;
 
   // ── State ───────────────────────────────────────
   let chapter = 0, begun = false, beginT = 0, kick = 0, level = 0;
@@ -556,11 +612,23 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
     // hand the frame to the fx plug-ins
     fxState.camVel.copy(cam.position).sub(lastCam).divideScalar(Math.max(dt, 1e-4));
     lastCam.copy(cam.position);
-    fxState.chapter = chapter; fxState.kick = k; fxState.warm = warm; fxState.level = level;
+    fxState.chapter = chapter; fxState.kick = kick; fxState.k = k; fxState.warm = warm; fxState.level = level;
+    fxState.t = t; fxState.dt = dt;
     fxState.begun = begun; fxState.beginT = beginT; fxState.mouse.x = mouse.x; fxState.mouse.y = mouse.y;
-    fxState.lampPos.copy(ember.position); fxState.moodBloom = moodBloom; fxState.moodTorch = moodTorch;
+    fxState.lamp.copy(ember.position); fxState.moodBloom = moodBloom; fxState.moodTorch = moodTorch;
     fxState.moodPortal = moodPortal;
     fxState.proximity = THREE.MathUtils.clamp(1 - (cam.position.z - PORTAL_Z - 9) / 50, 0, 1);
+    for (let i = 0; i < torches.length; i++) fxState.torchLit[i] = torches[i].lit;
+    cam.updateMatrixWorld();
+    v3.set(0, 3.8, PORTAL_Z).project(cam);
+    fxState.portalNDC.set(v3.x, v3.y); fxState.portalOn = v3.z < 1 && Math.abs(v3.x) < 1.3 && Math.abs(v3.y) < 1.3;
+    v3.copy(ember.position).project(cam);
+    fxState.lampNDC.set(v3.x, v3.y); fxState.lampOn = begun && v3.z < 1 && Math.abs(v3.x) < 1.2 && Math.abs(v3.y) < 1.2;
+    // adaptive quality: drop a level after ~2s of long frames, recover after ~8s of short ones
+    if (dt > 0.024) { slowFor += dt; fastFor = 0; } else { fastFor += dt; slowFor = Math.max(0, slowFor - dt * 0.5); }
+    if (slowFor > 2 && fxState.quality > 0) { fxState.quality--; slowFor = 0; }
+    if (fastFor > 8 && fxState.quality < 2) { fxState.quality++; fastFor = 0; }
+    distortUniforms.uTime.value = t;
     fxCall('update', dt, t, fxState);
 
     composer.render();
@@ -576,6 +644,7 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
     const w = window.innerWidth, h = window.innerHeight;
     renderer.setSize(w, h); composer.setSize(w, h);
     cam.aspect = w / h; cam.updateProjectionMatrix();
+    distortUniforms.uAspect.value = w / h;
     placeSwarm(chapter);
     fxCall('onResize', w, h);
   });
