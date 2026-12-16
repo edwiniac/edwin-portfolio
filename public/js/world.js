@@ -324,8 +324,44 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
   composer.addPass(bloom);
   const film = new ShaderPass({ ...FilmShader, defines: { SAMPLES: coarse ? 2 : 6 } });
   composer.addPass(film);
-  composer.addPass(new OutputPass());
+  const output = new OutputPass();
+  composer.addPass(output);
   const bloomBase = bloom.strength;
+
+  // ── FX plug-ins (js/fx/*.js) ────────────────────
+  // Each module exports install(ctx) → { update(dt, t, s)?, onChapter(i, prev)?, onBurst(p, x, y)?,
+  // onIgnite(ch)?, onResize(w, h)? }. A module that fails to load or throws is simply skipped.
+  const SLOT_BEFORE = { scene: bloom, post: film, grade: output };
+  const fxList = [];
+  const fxState = {
+    chapter: 0, prev: 0, kick: 0, warm: 0, level: 0, begun: false, beginT: 0,
+    mouse: { x: 0, y: 0 }, pointer, lampPos: new THREE.Vector3(), camVel: new THREE.Vector3(),
+    moodBloom: 1, moodTorch: 1, moodPortal: 1, proximity: 0, torches,
+  };
+  const tier = coarse ? 'low' : (Math.min(window.devicePixelRatio, 2) * window.innerWidth * window.innerHeight > 3.2e6 ? 'mid' : 'high');
+  const fxCtx = {
+    THREE, scene, cam, renderer, composer, bloom, film, output, unit,
+    PORTAL_Z, STOPS, BASE_FOV, coarse, reduce, tier, state: fxState,
+    // slot: 'scene' (before bloom: things that should glow), 'post' (after bloom, before film), 'grade' (last, before output)
+    addPass(pass, slot = 'post') {
+      const idx = composer.passes.indexOf(SLOT_BEFORE[slot] || film);
+      composer.insertPass(pass, idx < 0 ? composer.passes.length - 1 : idx);
+      return pass;
+    },
+  };
+  const FX_MODULES = ['sky', 'volumetrics', 'particles', 'surfaces'];
+  const fxCall = (name, ...args) => {
+    for (const fx of fxList) {
+      if (!fx[name]) continue;
+      try { fx[name](...args); } catch (e) { console.warn('[fx]', fx.__name, name, e); fx[name] = null; }
+    }
+  };
+  for (const name of FX_MODULES) {
+    import(`./fx/${name}.js`).then(async m => {
+      const api = await m.install(fxCtx);
+      if (api) { api.__name = name; fxList.push(api); api.onChapter?.(fxState.chapter, fxState.prev); }
+    }).catch(e => console.warn('[fx] skipped', name, e));
+  }
 
   // ── State ───────────────────────────────────────
   let chapter = 0, begun = false, beginT = 0, kick = 0, level = 0;
@@ -354,6 +390,7 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
     }
     g.userData.life = 1;
     scene.add(g); bursts.push(g);
+    fxCall('onBurst', p, cx, cy);
   }
 
   // ── Loop ────────────────────────────────────────
@@ -516,8 +553,19 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
     }
     dust.geometry.attributes.position.needsUpdate = true;
 
+    // hand the frame to the fx plug-ins
+    fxState.camVel.copy(cam.position).sub(lastCam).divideScalar(Math.max(dt, 1e-4));
+    lastCam.copy(cam.position);
+    fxState.chapter = chapter; fxState.kick = k; fxState.warm = warm; fxState.level = level;
+    fxState.begun = begun; fxState.beginT = beginT; fxState.mouse.x = mouse.x; fxState.mouse.y = mouse.y;
+    fxState.lampPos.copy(ember.position); fxState.moodBloom = moodBloom; fxState.moodTorch = moodTorch;
+    fxState.moodPortal = moodPortal;
+    fxState.proximity = THREE.MathUtils.clamp(1 - (cam.position.z - PORTAL_Z - 9) / 50, 0, 1);
+    fxCall('update', dt, t, fxState);
+
     composer.render();
   }
+  const lastCam = cam.position.clone();
   frame();
 
   document.addEventListener('visibilitychange', () => {
@@ -529,20 +577,25 @@ export function createWorld(canvas, { reduce = false, coarse = false } = {}) {
     renderer.setSize(w, h); composer.setSize(w, h);
     cam.aspect = w / h; cam.updateProjectionMatrix();
     placeSwarm(chapter);
+    fxCall('onResize', w, h);
   });
 
   return {
     chapters: STOPS.length,
     begin() { begun = true; beginT = performance.now() * 0.001; ember.visible = true; ember.position.copy(cam.position).add(v3.set(0, 0.5, -5)); },
     setChapter(i, { warp = true } = {}) {
+      const prev = chapter;
       chapter = Math.max(0, Math.min(STOPS.length - 1, i));
       setShape(MOOD[chapter].shape); placeSwarm(chapter);
       if (warp && !reduce) kick = 1;
+      fxState.prev = prev; fxState.chapter = chapter;
+      if (prev !== chapter || !warp) fxCall('onChapter', chapter, prev);
     },
     // light the torches for chapter i; returns true if they were dark until now
     ignite(i) {
       let fresh = false;
       torches.forEach(tc => { if (tc.ch === i && tc.target === 0) { tc.target = 1; fresh = true; } });
+      if (fresh) fxCall('onIgnite', i);
       return fresh;
     },
     litCount() { return torches.filter(tc => tc.target === 1).length / 2; },
